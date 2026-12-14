@@ -73,3 +73,65 @@ npm test
 ```
 
 Os testes usam Jest e Supertest e executam localmente sem serviços externos.
+
+## Testes de performance com k6
+
+Os testes estão em [`test/k6`](test/k6). São necessários Node.js 18+, npm e k6 1.0 ou superior com Web Dashboard. A execução exercita a API local e cria usuários em memória; reiniciar a API limpa esses dados. Use somente ambientes em que você esteja autorizado a aplicar carga.
+
+### Como executar
+
+No PowerShell, na raiz do projeto, instale as dependências e inicie a API:
+
+```powershell
+npm ci
+npm start
+```
+
+Em outro terminal PowerShell, também na raiz, execute:
+
+```powershell
+k6 version
+$env:BASE_URL = "http://localhost:3000"
+$env:K6_WEB_DASHBOARD = "true"
+$env:K6_WEB_DASHBOARD_PORT = "-1"
+$env:K6_WEB_DASHBOARD_EXPORT = "test\k6\dashboard.html"
+k6 run test\k6\performance.js
+```
+
+O dashboard exportado estará em [`test/k6/dashboard.html`](test/k6/dashboard.html) e o resumo numérico em [`test/k6/summary.json`](test/k6/summary.json); abra o HTML no navegador. A execução sobrescreve os dois arquivos. `K6_WEB_DASHBOARD_PORT=-1` desativa a interface HTTP, mantendo a exportação HTML. O resumo é gerado pelo `handleSummary` sem incluir o token retornado pelo setup.
+
+Os cenários duram 90 segundos, mais eventual tempo de conclusão das requisições. Por padrão eles rodam simultaneamente: até 3 VUs no modelo fechado e até 100 iterações/s no aberto. O código de saída do k6 será **99** se algum threshold falhar: isso é esperado quando os SLOs são violados, mas também pode indicar problemas de execução, como iterações descartadas. Verifique cada threshold no resumo, não apenas o código de saída.
+
+Variáveis opcionais, definidas no mesmo terminal antes do comando:
+
+| Variável | Padrão | Uso |
+|---|---|---|
+| `BASE_URL` | `http://localhost:3000` | Endereço da API |
+| `API_EMAIL` | `admin@ecommerce.local` | Usuário existente para o setup |
+| `API_PASSWORD` | `123456` | Senha desse usuário |
+| `CLOSED_VUS` | `3` | Pico de VUs do cenário fechado |
+| `OPEN_RATE` | `100` | Pico de iterações por segundo do cenário aberto |
+
+`OPEN_RATE` e `CLOSED_VUS` devem ser inteiros positivos. Não use credenciais reais em arquivos versionados. O teste pressupõe a massa inicial de produtos e os endpoints desta API.
+
+### Onde os conceitos foram aplicados
+
+| Conceito | Implementação |
+|---|---|
+| Ramp-up e ramp-down | Os `stages` dos dois cenários em [`performance.js`](test/k6/performance.js) sobem por 15 s, sustentam a carga por 60 s e descem por 15 s. |
+| Think time | `sleep(1)` em `closedModel` simula a pausa do usuário entre jornadas; falhas intermediárias também são seguidas de pausa. |
+| Checks | `check` valida autenticação, cadastro, token, perfil e status HTTP das consultas; as consultas medidas usam [`requests.js`](test/k6/lib/requests.js). |
+| Thresholds | `options.thresholds` em [`performance.js`](test/k6/performance.js) verifica a duração média até 400 ms e erros da aplicação até 1% **por endpoint**, além de checks do cenário fechado, respostas inválidas, transporte e iterações descartadas. |
+| Dados únicos | `closedModel` usa `crypto.randomUUID()` no e-mail de cada cadastro, evitando colisões entre VUs, iterações e execuções. |
+| Reaproveitamento de dados | O token retornado pelo login no `setup` é passado a `openModel` e usado em `GET /orders`; o cenário fechado também usa o token do próprio login em `GET /users/me`. |
+| Variáveis de ambiente | [`config.js`](test/k6/lib/config.js) lê URL, credenciais e intensidade; as variáveis do dashboard configuram a exportação. |
+| Massa externa e SharedArray | [`search-terms.json`](test/k6/data/search-terms.json) é carregado uma vez no `SharedArray` em [`performance.js`](test/k6/performance.js), e seus termos são alternados nas buscas. |
+| Setup | `setup()` faz login uma vez, valida a resposta e distribui o token aos VUs; uma falha interrompe a execução. |
+| Métricas customizadas | [`metrics.js`](test/k6/lib/metrics.js) define `registration_duration` (Trend), `application_errors`, `invalid_responses` e `transport_errors` (Rate). As três últimas são registradas por endpoint nas consultas do modelo aberto. |
+| Modelo fechado | `usuarios_fechado` usa `ramping-vus`: a carga depende do número de VUs e do tempo da jornada cadastro → login → perfil → pausa. |
+| Modelo aberto | `throughput_aberto` usa `ramping-arrival-rate`: cada iteração faz **uma** consulta, alternando produtos, busca e pedidos; o alvo é iterações/s, não VUs nem throughput garantido. `dropped_iterations` denuncia falta de capacidade no gerador. As requisições do modelo fechado são adicionais. |
+| Modularização | [`performance.js`](test/k6/performance.js) orquestra cenários; [`config.js`](test/k6/lib/config.js), [`requests.js`](test/k6/lib/requests.js), [`metrics.js`](test/k6/lib/metrics.js) e a massa externa separam responsabilidades. |
+
+`application_errors` conta somente respostas HTTP 5xx; seu denominador inclui todas as consultas ao endpoint. Respostas 4xx/3xx inesperadas e falhas de transporte (status 0) são medidas separadamente e devem ser zero para interpretar o resultado como problema da aplicação. Os checks registram respostas diferentes de 200, inclusive 503. Os thresholds de SLO se aplicam aos três endpoints consultados no modelo aberto, não a todos os endpoints da API.
+
+Uma execução real e a análise dos endpoints acima do SLO estão em [`test/k6/EVIDENCIAS.md`](test/k6/EVIDENCIAS.md).
